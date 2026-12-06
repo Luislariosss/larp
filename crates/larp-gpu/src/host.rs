@@ -13987,6 +13987,11 @@ impl Host {
         let made = unsafe {
             if let Some((heap, offset)) = placement {
                 device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+            } else if crate::copyslab::owned_on()
+                && let Some(placed) = crate::copyslab::owned(&device, size)
+            {
+                buffer = Some(placed);
+                Ok(())
             } else {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);

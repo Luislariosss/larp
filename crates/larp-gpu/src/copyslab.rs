@@ -17,6 +17,10 @@
 //! first upload, `lookup` makes a committed (zeroed) copy instead.
 //! Memory of heaps is counted into the copies' pool whole, as the card takes
 //! it.
+//!
+//! Copies of memory the GPU owns (`Shadow::owned_copy`) are placed too (on
+//! unless `LARP_SHADOW_PLACED=0`), but in a different kind of heap: see
+//! [`owned`].
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -36,6 +40,41 @@ pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_COPY_SLAB").is_ok_and(|v| !matches!(v.trim(), "" | "0")))
 }
+
+/// On unless `LARP_SHADOW_PLACED=0`: the host copies of memory the GPU owns
+/// (`Shadow::owned_copy`) are placed too, in heaps that are only ever given
+/// new (zeroed) memory: see [`owned`].
+pub(crate) fn owned_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADOW_PLACED").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
+}
+
+/// Heaps of owned copies: each with the first byte nothing was placed on
+/// (memory of a heap that is new is zeroed, as a committed buffer's is, and
+/// that is all a copy of memory the GPU owns may be given: it is read where
+/// nothing wrote it). A range of a destroyed buffer is not given again: its
+/// bytes are what the buffer left. A heap with no buffer left is let go
+/// whole (its memory is the card's again), and the next buffers make a new
+/// one: nothing but a fresh heap is zeroed.
+struct Fresh {
+    heap: ID3D12Heap,
+    bytes: u64,
+    next: u64,
+    live: u32,
+}
+
+#[derive(Default)]
+struct FreshHeaps {
+    /// By number, which a [`Range`] names; `None` for one let go.
+    slots: Vec<Option<Fresh>>,
+    /// The heap new buffers go in.
+    cur: Option<usize>,
+}
+
+static FRESH: Mutex<FreshHeaps> = Mutex::new(FreshHeaps { slots: Vec::new(), cur: None });
+
+/// The largest owned copy placed here; larger ones stay committed.
+const OWNED_MOST: u64 = 16 << 20;
 
 struct Slab {
     heap: ID3D12Heap,
@@ -180,7 +219,7 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
         return None;
     };
     // The range goes back when the host destroys the buffer.
-    let range = Box::into_raw(Box::new(Range { methods: &METHODS, refs: AtomicU32::new(1), slab, at, size }));
+    let range = Box::into_raw(Box::new(Range { methods: &METHODS, refs: AtomicU32::new(1), slab, at, size, owned: false }));
     // SAFETY: a COM object of ours, its first field its method table.
     let unknown = unsafe { IUnknown::from_raw(range.cast()) };
     // SAFETY: a plain call on a live object; the host takes a reference of its
@@ -206,6 +245,9 @@ struct Range {
     slab: usize,
     at: u64,
     size: u64,
+    /// Of a heap of owned copies (`FRESH`): the range is not given back; the
+    /// heap goes when its last buffer does.
+    owned: bool,
 }
 
 #[repr(C)]
@@ -249,8 +291,114 @@ impl Range {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let range = unsafe { Box::from_raw(this.cast::<Range>()) };
-            hold(range.slab, range.at, range.size);
+            if range.owned {
+                let gone = {
+                    let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
+                    let n = range.slab;
+                    let empty = fresh.slots.get_mut(n).and_then(Option::as_mut).is_some_and(|f| {
+                        f.live = f.live.saturating_sub(1);
+                        f.live == 0
+                    });
+                    if empty {
+                        if fresh.cur == Some(n) {
+                            fresh.cur = None;
+                        }
+                        fresh.slots[n].take()
+                    } else {
+                        None
+                    }
+                };
+                // The heap goes here, with no lock held.
+                drop(gone);
+            } else {
+                hold(range.slab, range.at, range.size);
+            }
         }
         left
     }
+}
+
+/// A buffer of `size` bytes (a multiple of 64 KiB) of memory the GPU owns,
+/// placed in a heap of new memory (zeroed) as `Host::owned_title_buffer`
+/// makes a committed one; `None` where it cannot be (the caller makes a
+/// committed one).
+///
+/// A range is never given again: only a fresh heap is zeroed. A heap is let
+/// go when its last buffer is destroyed, so memory is not reclaimed piece by
+/// piece.
+pub(crate) fn owned(device: &ID3D12Device10, size: u64) -> Option<ID3D12Resource> {
+    let size = size.max(1).next_multiple_of(ALIGN);
+    if size > OWNED_MOST {
+        return None;
+    }
+    let (slab, at, heap) = loop {
+        let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = fresh.cur
+            && let Some(f) = fresh.slots[n].as_mut()
+            && f.bytes - f.next >= size
+        {
+            let at = f.next;
+            f.next += size;
+            f.live += 1;
+            break (n, at, f.heap.clone());
+        }
+        let bytes = SLAB;
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation; a new heap is zeroed (no CREATE_NOT_ZEROED).
+        if unsafe { device.CreateHeap(&desc, &mut heap) }.is_err() {
+            return None;
+        }
+        let heap = heap?;
+        crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+        let fresh_heap = Some(Fresh { heap, bytes, next: 0, live: 0 });
+        let n = match fresh.slots.iter().position(Option::is_none) {
+            Some(n) => {
+                fresh.slots[n] = fresh_heap;
+                n
+            }
+            None => {
+                fresh.slots.push(fresh_heap);
+                fresh.slots.len() - 1
+            }
+        };
+        fresh.cur = Some(n);
+    };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain placement in a live heap, on a range nothing was placed on.
+    let made = unsafe { device.CreatePlacedResource2(&heap, at, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer) };
+    let Some(buffer) = made.ok().and(buffer) else {
+        // The range is not used: the heap counts one buffer less.
+        let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(f)) = fresh.slots.get_mut(slab) {
+            f.live = f.live.saturating_sub(1);
+        }
+        return None;
+    };
+    let range = Box::into_raw(Box::new(Range { methods: &METHODS, refs: AtomicU32::new(1), slab, at, size, owned: true }));
+    // SAFETY: a COM object of ours, its first field its method table.
+    let unknown = unsafe { IUnknown::from_raw(range.cast()) };
+    // SAFETY: a plain call on a live object; the host releases its reference
+    // when it destroys the buffer.
+    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
+        drop(buffer);
+        return None;
+    }
+    Some(buffer)
 }
