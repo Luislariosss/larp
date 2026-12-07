@@ -38,7 +38,7 @@ const ALIGN: u64 = 64 << 10;
 /// `LARP_COPY_SLAB=1`: uploaded host copies are placed in shared heaps.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_COPY_SLAB").is_ok_and(|v| !matches!(v.trim(), "" | "0")))
+    *ON.get_or_init(|| std::env::var("LARP_COPY_SLAB").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off")))
 }
 
 /// `LARP_SHADOW_PLACED=1` (off by default): the host copies of memory the GPU owns
@@ -127,8 +127,10 @@ fn hold(slab: usize, at: u64, size: u64) {
         submission: crate::host::started() + 1,
         frame: crate::frame::current() + HELD_FRAMES,
     };
-    HELD.lock().unwrap_or_else(|e| e.into_inner()).push(held);
-    HELD_COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut list = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    list.push(held);
+    // Kept with the list, under its lock: `give_held` reads it to skip the lock.
+    HELD_COUNT.store(list.len() as u64, Ordering::Relaxed);
 }
 
 /// Gives back the held ranges that may go.
@@ -143,9 +145,9 @@ fn give_held() {
             .into_iter()
             .partition(|h| finished >= h.submission && frame >= h.frame);
         *held = keep;
+        HELD_COUNT.store(held.len() as u64, Ordering::Relaxed);
         ready
     };
-    HELD_COUNT.fetch_sub(ready.len() as u64, Ordering::Relaxed);
     for held in ready {
         give(held.slab, held.at, held.size);
     }
@@ -384,11 +386,24 @@ pub(crate) fn owned(device: &ID3D12Device10, size: u64) -> Option<ID3D12Resource
     // SAFETY: plain placement in a live heap, on a range nothing was placed on.
     let made = unsafe { device.CreatePlacedResource2(&heap, at, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer) };
     let Some(buffer) = made.ok().and(buffer) else {
-        // The range is not used: the heap counts one buffer less.
-        let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(Some(f)) = fresh.slots.get_mut(slab) {
-            f.live = f.live.saturating_sub(1);
-        }
+        // The range is not used: the heap counts one buffer less, and is let go (as `Range` lets one
+        // go) if that leaves it with none.
+        let gone = {
+            let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
+            let empty = fresh.slots.get_mut(slab).and_then(Option::as_mut).is_some_and(|f| {
+                f.live = f.live.saturating_sub(1);
+                f.live == 0
+            });
+            if empty {
+                if fresh.cur == Some(slab) {
+                    fresh.cur = None;
+                }
+                fresh.slots[slab].take()
+            } else {
+                None
+            }
+        };
+        drop(gone);
         return None;
     };
     let range = Box::into_raw(Box::new(Range { methods: &METHODS, refs: AtomicU32::new(1), slab, at, size, owned: true }));
