@@ -302,10 +302,16 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        // `LARP_UPLOAD_PRERESERVE`: the floor of upload heaps that live is not released.
-        let floor = kind == Kind::Upload as usize
-            && pool.heaps.iter().flatten().count() <= crate::perf_flags::upload_prereserve();
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() && !floor {
+        // `LARP_UPLOAD_PRERESERVE`: the floor of upload heaps that live is not released. The
+        // switch is read first, and the heaps counted only while it is on and a heap has just
+        // emptied: with it unset, a release counts nothing.
+        let floor = || {
+            kind == Kind::Upload as usize && {
+                let n = crate::perf_flags::upload_prereserve();
+                n != 0 && pool.heaps.iter().flatten().count() <= n
+            }
+        };
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() && !floor() {
             pool.heaps[heap].take()
         } else {
             None
