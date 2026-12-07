@@ -3736,6 +3736,7 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
+        let first_pass = picks.passes == 0;
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
@@ -3923,6 +3924,10 @@ impl State {
                 }
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
+        if first_pass && started.elapsed().as_millis() >= 30 {
+            // The heavy scene began (read by dstorage's prefetch list).
+            crate::HEAVY_SCENE_SEEN.store(true, Ordering::Relaxed);
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);

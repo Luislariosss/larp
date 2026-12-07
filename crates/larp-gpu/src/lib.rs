@@ -75,6 +75,9 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+/// Set when the first slow descriptor pass (the log's `first_pass=true`) ran:
+/// the heavy scene began (read by dstorage's prefetch list).
+pub static HEAVY_SCENE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

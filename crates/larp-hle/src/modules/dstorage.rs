@@ -35,7 +35,8 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
-mod stats;
+mod prefetch;
+pub(crate) mod stats;
 mod store;
 
 use stats::{Phase, Served, Stamp};
@@ -158,7 +159,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id, name: name.into() });
     put(out, file)
 }
 
@@ -244,7 +245,11 @@ fn staging_override() -> Option<u64> {
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_override().unwrap_or_else(|| u64::from(size));
-    tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
+    if stats::env_enabled() {
+        tracing::info!(requested = size, effective, "dstorage: staging buffer size");
+    } else {
+        tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
+    }
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
     }
@@ -287,6 +292,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The path as the title gave it (the prefetch list's key).
+    name: Box<str>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -519,7 +526,17 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        if stats::env_enabled() {
+            tracing::info!(workers = started, "dstorage: workers");
+            let _ = std::thread::Builder::new()
+                .name("dstorage stats".into())
+                .spawn(|| loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    stats::report();
+                });
+        } else {
+            tracing::debug!(workers = started, "dstorage: workers");
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -535,11 +552,11 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    prefetch::start(dir.clone());
     store::open(dir);
 }
 
 /// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
 fn depth_now() -> (usize, usize) {
     let Some(scheduler) = scheduler() else {
         return (0, 0);
@@ -1319,11 +1336,10 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file = &state.file;
     let mut done = 0;
-    loop {
+    let result = loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1332,7 +1348,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
+    };
+    if result.is_ok() && prefetch::active() {
+        prefetch::on_read(&state.name, request.offset, out.len() as u64);
     }
+    result
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how

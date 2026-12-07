@@ -787,7 +787,6 @@ impl Wanted<'_> {
 }
 
 /// The store's line of the diagnostics report.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     let take = |a: &AtomicU64| a.swap(0, Relaxed);
     let state = match STATE.load(Acquire) {
@@ -799,7 +798,7 @@ pub(crate) fn report() {
         _ => "failed",
     };
     let mb = |b: u64| b as f64 / 1e6;
-    tracing::debug!(
+    let line = format!(
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
@@ -821,6 +820,11 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
+    if super::stats::env_enabled() {
+        tracing::info!("{line}");
+    } else {
+        tracing::debug!("{line}");
+    }
 }
 
 #[cfg(test)]
