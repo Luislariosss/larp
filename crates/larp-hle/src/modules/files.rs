@@ -535,7 +535,7 @@ pub extern "system" fn ReadFile(
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
-    let t0 = super::dstorage::stats::enabled().then(std::time::Instant::now);
+    let t0 = super::dstorage::stats::env_enabled().then(std::time::Instant::now);
     let (done, error) = {
         // The kernel's write into a page that is not mapped fails the read
         // with no fault a handler could wait out: no change of the runtime's
@@ -554,7 +554,8 @@ pub extern "system" fn ReadFile(
             // SAFETY: caller passed a valid out pointer when `done != 0`.
             unsafe { *read }
         } else {
-            len
+            // A failed read moved no bytes (a pending overlapped one is counted by nothing here).
+            0
         };
         super::dstorage::stats::record_readfile(u64::from(got), t0.elapsed().as_nanos() as u64);
     }

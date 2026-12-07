@@ -333,7 +333,7 @@ pub(super) fn start(dir: PathBuf) {
     // `LARP_DSTORAGE_PREFETCH_RECORD=0`), and the next run prefetches it.
     let have_list = dir.join("prefetch.bin").is_file();
     let record_env = std::env::var_os("LARP_DSTORAGE_PREFETCH_RECORD");
-    let mut budget = env_u64("LARP_DSTORAGE_PREFETCH_MB").unwrap_or(DEFAULT_MB) << 20;
+    let mut budget = env_u64("LARP_DSTORAGE_PREFETCH_MB").unwrap_or(DEFAULT_MB).saturating_mul(1 << 20);
     let record = match record_env {
         Some(v) => v == "1",
         None => budget > 0 && !have_list,
@@ -362,7 +362,7 @@ pub(super) fn start(dir: PathBuf) {
             .spawn(move || write_loop(&list));
     }
     if budget > 0 {
-        let min_free = env_u64("LARP_DSTORAGE_PREFETCH_MIN_FREE_MB").unwrap_or(4096) << 20;
+        let min_free = env_u64("LARP_DSTORAGE_PREFETCH_MIN_FREE_MB").unwrap_or(4096).saturating_mul(1 << 20);
         let _ = std::thread::Builder::new()
             .name("dstorage prefetch".into())
             .spawn(move || prefetch(&list, budget, min_free));
@@ -386,6 +386,9 @@ fn write_loop(list: &Path) {
         let scene = SCENE_MS.load(Relaxed);
         let text = format(&names, &merge(&events), (scene != u32::MAX).then_some(scene));
         let tmp = list.with_extension("tmp");
+        if let Some(dir) = list.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         if std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, list)).is_err() {
             tracing::warn!(list = %list.display(), "dstorage prefetch: the list cannot be written");
         }
