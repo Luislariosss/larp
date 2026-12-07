@@ -105,15 +105,17 @@ struct Pool {
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// Said once: a heap made ahead of a take was refused (it says nothing of the next take's).
+    ahead_refused: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false, ahead_refused: false },
+    Pool { heaps: Vec::new(), refused: false, ahead_refused: false },
+    Pool { heaps: Vec::new(), refused: false, ahead_refused: false },
+    Pool { heaps: Vec::new(), refused: false, ahead_refused: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -124,9 +126,20 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A heap of `kind` made: the driver call, counted and noted; `None` (and the kind committed from
-/// then on) where the host refuses.
-fn create(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
+impl Pool {
+    /// A heap of this kind the host would not make, noted: `true` where that is news, to say once.
+    /// One a take asked for refuses the kind for good, its buffers committed from then on. One
+    /// made ahead of a take (`speculative`, [`prereserve`]) only ends the pre-reserving: the kind
+    /// is not refused, and the take that needs it makes a heap again.
+    fn refused_create(&mut self, speculative: bool) -> bool {
+        let said = if speculative { &mut self.ahead_refused } else { &mut self.refused };
+        !std::mem::replace(said, true)
+    }
+}
+
+/// A heap of `kind` made: the driver call, counted and noted; `None` where the host refuses (and,
+/// for a take, the kind committed from then on; a heap made ahead refuses nothing: [`prereserve`]).
+fn create(device: &ID3D12Device, kind: Kind, speculative: bool) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -148,10 +161,16 @@ fn create(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        let news = pools[kind as usize].refused_create(speculative);
+        if news {
+            if speculative {
+                tracing::warn!(
+                    kind = kind as usize,
+                    "the host refused a heap made ahead: pre-reserving stops, and a heap is made when a take needs one"
+                );
+            } else {
+                tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            }
         }
         return None;
     };
@@ -208,7 +227,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let heap = create(device, kind)?;
+    let heap = create(device, kind, false)?;
     let mut free = BTreeMap::new();
     if HEAP > len {
         free.insert(len, HEAP - len);
@@ -230,10 +249,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 }
 
 /// `LARP_UPLOAD_PRERESERVE`: makes the heaps of upload memory the flag asks for, empty, once, as the host
-/// starts (in the thread that makes it, before any scene).
+/// starts (in the thread that makes it, before any scene). A heap the host refuses ends the
+/// pre-reserving, said once: upload memory is not refused, and a take makes a heap when it needs
+/// one (as without the flag).
 pub(crate) fn prereserve(device: &ID3D12Device) {
     for _ in 0..crate::perf_flags::upload_prereserve() {
-        let Some(heap) = create(device, Kind::Upload) else { return };
+        let Some(heap) = create(device, Kind::Upload, true) else { return };
         let mut free = BTreeMap::new();
         free.insert(0, HEAP);
         install(Heap { heap, free, free_bytes: HEAP });
@@ -497,4 +518,31 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pool;
+
+    // `CreateHeap` cannot be made to fail without a device (no mock: `create` takes the real
+    // `ID3D12Device`), so what a refusal does to the pool is tested at the point `create` asks it:
+    // `Pool::refused_create`.
+    #[test]
+    fn a_heap_refused_ahead_leaves_the_kind_to_the_takes() {
+        let mut pool = Pool::default();
+        assert!(pool.refused_create(true), "a refusal made ahead is said once");
+        assert!(!pool.refused_create(true), "and not again");
+        assert!(!pool.refused, "so a take still makes a heap");
+        assert!(pool.refused_create(false), "a take's refusal is news in its turn");
+        assert!(pool.refused, "and refuses the kind, as before");
+    }
+
+    #[test]
+    fn a_heap_refused_by_a_take_refuses_the_kind() {
+        let mut pool = Pool::default();
+        assert!(pool.refused_create(false));
+        assert!(!pool.refused_create(false), "said once");
+        assert!(pool.refused);
+        assert!(!pool.ahead_refused, "a take's refusal is not the pre-reserve's");
+    }
 }
