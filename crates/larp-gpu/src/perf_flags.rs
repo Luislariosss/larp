@@ -67,6 +67,23 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// `LARP_UPLOAD_PRERESERVE=N` (off by default): N heaps, 1 to 16 (`=1` is one heap, not "on"); a switch
+/// word that is not a number (`on`, `true`) reads as 6. N heaps of upload memory are made when the
+/// host starts, and `put_back` never releases one while that leaves fewer than N, so no `CreateHeap`
+/// of 128 MiB (50 to 80 ms in the queue) falls in the middle of a scene.
+#[inline]
+pub(crate) fn upload_prereserve() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let v = std::env::var("LARP_UPLOAD_PRERESERVE").unwrap_or_default();
+        match v.trim().parse::<usize>() {
+            Ok(n) => n.min(16),
+            Err(_) if larp_core::switch::on("LARP_UPLOAD_PRERESERVE") => 6,
+            Err(_) => 0,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
