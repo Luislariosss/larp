@@ -18,8 +18,8 @@
 //! Memory of heaps is counted into the copies' pool whole, as the card takes
 //! it.
 //!
-//! Copies of memory the GPU owns (`Shadow::owned_copy`) are placed too (on
-//! unless `LARP_SHADOW_PLACED=0`), but in a different kind of heap: see
+//! Copies of memory the GPU owns (`Shadow::owned_copy`) are placed too (with
+//! `LARP_SHADOW_PLACED=1`), but in a different kind of heap: see
 //! [`owned`].
 
 use std::collections::BTreeMap;
@@ -41,12 +41,12 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_COPY_SLAB").is_ok_and(|v| !matches!(v.trim(), "" | "0")))
 }
 
-/// On unless `LARP_SHADOW_PLACED=0`: the host copies of memory the GPU owns
+/// `LARP_SHADOW_PLACED=1` (off by default): the host copies of memory the GPU owns
 /// (`Shadow::owned_copy`) are placed too, in heaps that are only ever given
 /// new (zeroed) memory: see [`owned`].
 pub(crate) fn owned_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_SHADOW_PLACED").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
+    *ON.get_or_init(|| std::env::var("LARP_SHADOW_PLACED").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off")))
 }
 
 /// Heaps of owned copies: each with the first byte nothing was placed on
