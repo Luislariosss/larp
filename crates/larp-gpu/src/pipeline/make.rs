@@ -11,11 +11,13 @@
 //!
 //! A draw or dispatch whose pipeline is still not made (a first run has no
 //! list, and the title creates its second batch 23 s before its world)
-//! asks for it ahead of the queue and waits ([`ready`]). A not-lasting
-//! one's draw is dropped rather than waited for while its ask is within its
-//! drop window: the first `LARP_PIPELINE_DROP_FRAMES` frames or
-//! `LARP_PIPELINE_DROP_MS` of wall time since its first ask, whichever lasts
-//! longer.
+//! asks for it ahead of the queue and waits ([`ready`]). A worker may be
+//! inside a driver compile of its own, so `LARP_PIPELINE_REQUESTED_WORKERS`
+//! (2 by default) of the steady workers take only the asked-for ones while
+//! the title is in play, and a not-lasting one's draw is dropped rather
+//! than waited for while its ask is within its drop window: the first
+//! `LARP_PIPELINE_DROP_FRAMES` frames or `LARP_PIPELINE_DROP_MS` of wall
+//! time since its first ask, whichever lasts longer.
 //!
 //! By default, a graphics pipeline made before any draw asked for it is released as
 //! soon as it is made ([`Pending::make`]): what its making leaves is its
@@ -1979,13 +1981,32 @@ impl Queue {
                 std::iter::from_fn(|| self.queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })?;
+        Some(Self::take(p, worker))
+    }
+
+    /// The next pipeline a draw or dispatch asked for, for a worker kept for
+    /// those ([`requested_workers`]): never one of the queued, so that one of
+    /// these workers is always free when a new zone first draws a pipeline.
+    fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        // A requested entry can have been claimed by a title thread ([`claim`]).
+        let p = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        Some(Self::take(p, worker))
+    }
+
+    /// Marks `p`, taken from the queue, as being made by worker `worker`.
+    fn take(p: Arc<Pending>, worker: usize) -> Arc<Pending> {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
-        Some(p)
+        p
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+/// Signalled when a pipeline a draw or dispatch asked for is queued
+/// ([`start`]): the workers kept for those ([`requested_workers`]) wait on
+/// this one only, and general work never wakes them.
+static REQUESTED_AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -2009,16 +2030,27 @@ fn start(p: &Arc<Pending>, priority: u8) {
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        if priority == REQUESTED {
+            // A worker kept for these ([`requested_workers`]) takes it now,
+            // ahead of the queued ones the others are making.
+            REQUESTED_AVAILABLE.notify_one();
+        }
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+/// The next pipeline for a worker, waiting for one: a worker kept for the
+/// pipelines draws ask for (`requested_only`, [`requested_workers`]) waits
+/// on [`REQUESTED_AVAILABLE`], which only those notifications wake, so it is
+/// never busy with a queued one when a draw first asks.
+fn next(worker: usize, requested_only: bool) -> Arc<Pending> {
+    let signal = if requested_only { &REQUESTED_AVAILABLE } else { &AVAILABLE };
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        let popped = if requested_only { queue.pop_requested(worker) } else { queue.pop(worker) };
+        if let Some(p) = popped {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = signal.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -2118,6 +2150,55 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
 
+/// The queue already puts a pipeline a draw or dispatch asks for
+/// (`REQUESTED`) ahead of the queued ones, both for the workers
+/// ([`Queue::pop`]) and for a title thread that makes one itself
+/// ([`claim`]), and a worker that takes one runs at normal priority
+/// ([`boost_on_pop`]). What that does not give is a worker to take it with:
+/// every worker may be inside a driver compile of its own (600-900 ms for a
+/// graphics pipeline, up to 14 s for a compute one), so the ask waits for
+/// one to come free and then for the compile.
+///
+/// `LARP_PIPELINE_REQUESTED_WORKERS` keeps that many of the steady workers
+/// for `REQUESTED` ones alone: they take nothing queued while the title is
+/// in play, so a new zone's first draws find one free. The count is taken
+/// from the steady workers (`worker_count`), never added to them, so a run
+/// makes no more threads than before; while the title is held at its menu,
+/// where nothing draws, they make the queued ones like any other worker and
+/// the hold loses no throughput. 2 when unset; 0 turns the reservation off.
+fn parse_requested_workers(raw: Option<&str>) -> usize {
+    const DEFAULT: usize = 2;
+    match raw.and_then(|value| value.trim().parse::<usize>().ok()) {
+        Some(n) => n.min(16),
+        None => DEFAULT,
+    }
+}
+
+fn requested_workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| parse_requested_workers(std::env::var("LARP_PIPELINE_REQUESTED_WORKERS").ok().as_deref()))
+}
+
+/// How many of `steady` workers are kept for the asked-for pipelines: the
+/// wanted count, but never more than `steady - 2`, so at least two are left
+/// for the queued ones (none on a PC with fewer than three workers).
+fn reserved_requested_workers(wanted: usize, steady: usize) -> usize {
+    wanted.min(steady.saturating_sub(2))
+}
+
+/// Whether `index` is one of `reserved` steady slots kept for the asked-for
+/// pipelines: the last of them.
+fn reserved_slot(index: usize, steady: usize, reserved: usize) -> bool {
+    reserved > 0 && index < steady && index + reserved >= steady
+}
+
+/// Whether the worker at `index` may take a queued (not yet asked for)
+/// pipeline now: a reserved one only while the title is held at its menu,
+/// where nothing draws; in play it waits for an ask and is then free for it.
+fn takes_queued(index: usize, steady: usize, reserved: usize, holding: bool) -> bool {
+    holding || !reserved_slot(index, steady, reserved)
+}
+
 /// The pipeline workers' stack size, if not the default (2 MiB).
 ///
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
@@ -2141,6 +2222,15 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        let reserved = reserved_requested_workers(requested_workers(), steady);
+        if reserved > 0 {
+            tracing::info!(
+                reserved,
+                steady,
+                "host pipeline workers: kept for the pipelines draws ask for while the title is in play \
+                 (LARP_PIPELINE_REQUESTED_WORKERS=0 to disable)"
+            );
+        }
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -2162,7 +2252,11 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        // A worker kept for the pipelines draws ask for takes
+                        // queued ones only while the title is held at its
+                        // menu, where nothing draws: the hold keeps its workers.
+                        let requested_only = !takes_queued(i, steady, reserved, holding_input());
+                        let p = next(i, requested_only);
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2892,6 +2986,68 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn a_worker_kept_for_asks_takes_only_those_and_a_claimed_one_is_passed_over() {
+        let mut queue = Queue::new();
+        let [v, c, asked] = [pending("vertex", "v"), pending("compute", "c"), pending("pixel", "asked")];
+        assert_eq!(queue.push(&v, QUEUED), Some(true));
+        assert_eq!(queue.push(&c, QUEUED), Some(true));
+        // Nothing asked for yet: the reserved worker waits, the others make.
+        assert!(queue.pop_requested(1).is_none());
+        assert_eq!(queue.push(&asked, REQUESTED), Some(true));
+        // A title thread claims the ask first ([`claim`]): the reserved
+        // worker passes over the stale entry and waits for the next.
+        asked.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(queue.pop_requested(1).is_none());
+        // A general worker still takes every lane, asked first.
+        let first = queue.pop(0).unwrap();
+        assert_eq!(first.shaders[0].hash, "c");
+        assert!(Arc::ptr_eq(&queue.pop(2).unwrap(), &v));
+        assert!(queue.pop(3).is_none());
+    }
+
+    #[test]
+    fn a_reserved_worker_that_finds_no_ask_leaves_the_queued_ones_alone() {
+        let mut queue = Queue::new();
+        let [a, b] = [pending("pixel", "a"), pending("vertex", "b")];
+        assert_eq!(queue.push(&a, REQUESTED), Some(true));
+        assert_eq!(queue.push(&b, QUEUED), Some(true));
+        // The requested lane comes first, then nothing queued for it.
+        assert!(Arc::ptr_eq(&queue.pop_requested(4).unwrap(), &a));
+        assert!(queue.pop_requested(4).is_none());
+        // The queued one is still there for a general worker.
+        assert!(Arc::ptr_eq(&queue.pop(5).unwrap(), &b));
+    }
+
+    #[test]
+    fn requested_workers_default_to_two_and_take_only_from_the_steady_ones() {
+        assert_eq!(parse_requested_workers(None), 2);
+        assert_eq!(parse_requested_workers(Some("")), 2);
+        assert_eq!(parse_requested_workers(Some("junk")), 2);
+        assert_eq!(parse_requested_workers(Some("0")), 0);
+        assert_eq!(parse_requested_workers(Some(" 1 ")), 1);
+        assert_eq!(parse_requested_workers(Some("4")), 4);
+        // Capped, and never more than all but two of the steady workers.
+        assert_eq!(parse_requested_workers(Some("99")), 16);
+        assert_eq!(reserved_requested_workers(2, 12), 2);
+        assert_eq!(reserved_requested_workers(2, 4), 2);
+        assert_eq!(reserved_requested_workers(2, 3), 1);
+        assert_eq!(reserved_requested_workers(2, 2), 0);
+        assert_eq!(reserved_requested_workers(0, 12), 0);
+        assert_eq!(reserved_requested_workers(16, 12), 10);
+        // The last steady slots are the reserved ones; hold-only workers
+        // past them are not.
+        for (index, reserved) in [(0, false), (1, false), (2, true), (3, true), (4, false)] {
+            assert_eq!(reserved_slot(index, 4, 2), reserved, "{index}");
+        }
+        assert!(!reserved_slot(2, 4, 0));
+        // In play they take requests only; at the menu they help the hold.
+        assert!(!takes_queued(3, 4, 2, false));
+        assert!(takes_queued(3, 4, 2, true));
+        assert!(takes_queued(1, 4, 2, false));
+        assert!(takes_queued(5, 4, 2, false));
     }
 
     #[test]
