@@ -11,13 +11,15 @@
 //!
 //! A draw or dispatch whose pipeline is still not made (a first run has no
 //! list, and the title creates its second batch 23 s before its world)
-//! asks for it ahead of the queue and waits ([`ready`]). A worker may be
-//! inside a driver compile of its own, so `LARP_PIPELINE_REQUESTED_WORKERS`
-//! (2 by default) of the steady workers take only the asked-for ones while
-//! the title is in play, and a not-lasting one's draw is dropped rather
-//! than waited for while its ask is within its drop window: the first
-//! `LARP_PIPELINE_DROP_FRAMES` frames or `LARP_PIPELINE_DROP_MS` of wall
-//! time since its first ask, whichever lasts longer.
+//! asks for it ahead of the queue and waits ([`ready`]). On an AMD host
+//! ([`amd_defaults`]) a worker may be inside a driver compile of its own, so
+//! `LARP_PIPELINE_REQUESTED_WORKERS` (2 by default) of the steady workers
+//! take only the asked-for ones while the title is in play, and a
+//! not-lasting one's draw is dropped rather than waited for while its ask is
+//! within its drop window: the first `LARP_PIPELINE_DROP_FRAMES` frames or
+//! `LARP_PIPELINE_DROP_MS` of wall time since its first ask, whichever lasts
+//! longer. Both defaults came from AMD sessions and are gated to AMD; the
+//! environment variables force or turn either off on any host.
 //!
 //! By default, a graphics pipeline made before any draw asked for it is released as
 //! soon as it is made ([`Pending::make`]): what its making leaves is its
@@ -753,22 +755,41 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// The budget `LARP_PIPELINE_WAIT_MS` asks for: 10 ms when unset.
-fn parse_wait_budget_env(raw: Option<&str>) -> Option<Duration> {
-    parse_wait_budget(Some(raw.unwrap_or("10")))
+/// Whether the defaults measured on AMD Radeon (an RX 9060 XT, driver
+/// 32.0.32029.2010, Windows 11) apply: the wait budget and the worker
+/// reservation default on only on an AMD host (`is_amd()`), since NVIDIA and
+/// Linux were not measured; the environment overrides either way.
+fn amd_defaults() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()))
+}
+
+fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
+    let ms = raw?.trim().parse::<u64>().ok()?;
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// The budget `LARP_PIPELINE_WAIT_MS` asks for: 10 ms when unset on an AMD
+/// host, none elsewhere.
+fn parse_wait_budget_env(raw: Option<&str>, amd: bool) -> Option<Duration> {
+    match raw {
+        Some(value) => parse_wait_budget(Some(value)),
+        None if amd => Some(Duration::from_millis(10)),
+        None => None,
+    }
 }
 
 /// Per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for non-lasting
-/// graphics pipelines: 10 ms when unset (played sessions: frames of 100 ms
-/// and more per 10k frames 35 -> 14, no pop-in); `LARP_PIPELINE_WAIT_MS=0`
-/// turns the budget off and leaves the default path: every pipeline waited
-/// for where the title's watchdog is fed ([`waits_for_all`]), a lasting
-/// one past the frame's budget, as before.
+/// graphics pipelines: 10 ms when unset on an AMD host (played sessions:
+/// frames of 100 ms and more per 10k frames 35 -> 14, no pop-in); none on
+/// another host unless set (`=0` turns it off there too). The default leaves
+/// the default path: every pipeline waited for where the title's watchdog is
+/// fed ([`waits_for_all`]), a lasting one past the frame's budget, as before.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
-        let budget = parse_wait_budget_env(raw.as_deref());
+        let budget = parse_wait_budget_env(raw.as_deref(), amd_defaults());
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
@@ -2165,18 +2186,23 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 /// from the steady workers (`worker_count`), never added to them, so a run
 /// makes no more threads than before; while the title is held at its menu,
 /// where nothing draws, they make the queued ones like any other worker and
-/// the hold loses no throughput. 2 when unset; 0 turns the reservation off.
-fn parse_requested_workers(raw: Option<&str>) -> usize {
-    const DEFAULT: usize = 2;
+/// the hold loses no throughput. 2 when unset on an AMD host (the default is
+/// gated with the wait budget, [`amd_defaults`]), none elsewhere; 0 turns the
+/// reservation off.
+fn parse_requested_workers(raw: Option<&str>, amd: bool) -> usize {
+    const DEFAULT_AMD: usize = 2;
     match raw.and_then(|value| value.trim().parse::<usize>().ok()) {
         Some(n) => n.min(16),
-        None => DEFAULT,
+        None if amd => DEFAULT_AMD,
+        None => 0,
     }
 }
 
 fn requested_workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| parse_requested_workers(std::env::var("LARP_PIPELINE_REQUESTED_WORKERS").ok().as_deref()))
+    *N.get_or_init(|| {
+        parse_requested_workers(std::env::var("LARP_PIPELINE_REQUESTED_WORKERS").ok().as_deref(), amd_defaults())
+    })
 }
 
 /// How many of `steady` workers are kept for the asked-for pipelines: the
@@ -2825,14 +2851,19 @@ mod tests {
     }
 
     #[test]
-    fn wait_budget_is_10_ms_unless_told_otherwise() {
-        // Unset: 10 ms, the default that keeps a frame from holding on a maker.
-        assert_eq!(parse_wait_budget_env(None), Some(Duration::from_millis(10)));
-        // 0 turns the budget off (the default wait path).
-        assert_eq!(parse_wait_budget_env(Some("0")), None);
-        assert_eq!(parse_wait_budget_env(Some(" 0 ")), None);
-        assert_eq!(parse_wait_budget_env(Some("25")), Some(Duration::from_millis(25)));
-        assert_eq!(parse_wait_budget_env(Some("junk")), None);
+    fn wait_budget_is_10_ms_on_amd_unless_told_otherwise() {
+        // Unset on AMD: 10 ms, the default that keeps a frame from holding on
+        // a maker. Unset elsewhere: no budget (the default wait path), since
+        // only AMD was measured.
+        assert_eq!(parse_wait_budget_env(None, true), Some(Duration::from_millis(10)));
+        assert_eq!(parse_wait_budget_env(None, false), None);
+        // 0 turns the budget off (the default wait path) on any host.
+        assert_eq!(parse_wait_budget_env(Some("0"), true), None);
+        assert_eq!(parse_wait_budget_env(Some(" 0 "), false), None);
+        // Set: it applies on any host.
+        assert_eq!(parse_wait_budget_env(Some("25"), true), Some(Duration::from_millis(25)));
+        assert_eq!(parse_wait_budget_env(Some("25"), false), Some(Duration::from_millis(25)));
+        assert_eq!(parse_wait_budget_env(Some("junk"), true), None);
     }
 
     #[test]
@@ -3022,15 +3053,18 @@ mod tests {
     }
 
     #[test]
-    fn requested_workers_default_to_two_and_take_only_from_the_steady_ones() {
-        assert_eq!(parse_requested_workers(None), 2);
-        assert_eq!(parse_requested_workers(Some("")), 2);
-        assert_eq!(parse_requested_workers(Some("junk")), 2);
-        assert_eq!(parse_requested_workers(Some("0")), 0);
-        assert_eq!(parse_requested_workers(Some(" 1 ")), 1);
-        assert_eq!(parse_requested_workers(Some("4")), 4);
+    fn requested_workers_default_to_two_on_amd_and_take_only_from_the_steady_ones() {
+        // Unset: 2 on AMD, none elsewhere (only AMD was measured).
+        assert_eq!(parse_requested_workers(None, true), 2);
+        assert_eq!(parse_requested_workers(None, false), 0);
+        assert_eq!(parse_requested_workers(Some(""), true), 2);
+        assert_eq!(parse_requested_workers(Some("junk"), false), 0);
+        // Set: it applies on any host.
+        assert_eq!(parse_requested_workers(Some("0"), true), 0);
+        assert_eq!(parse_requested_workers(Some(" 1 "), false), 1);
+        assert_eq!(parse_requested_workers(Some("4"), true), 4);
         // Capped, and never more than all but two of the steady workers.
-        assert_eq!(parse_requested_workers(Some("99")), 16);
+        assert_eq!(parse_requested_workers(Some("99"), true), 16);
         assert_eq!(reserved_requested_workers(2, 12), 2);
         assert_eq!(reserved_requested_workers(2, 4), 2);
         assert_eq!(reserved_requested_workers(2, 3), 1);
