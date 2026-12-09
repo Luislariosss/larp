@@ -764,11 +764,6 @@ fn amd_defaults() -> bool {
     *ON.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()))
 }
 
-fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
-    let ms = raw?.trim().parse::<u64>().ok()?;
-    (ms > 0).then(|| Duration::from_millis(ms))
-}
-
 /// The budget `LARP_PIPELINE_WAIT_MS` asks for: 10 ms when unset on an AMD
 /// host, none elsewhere.
 fn parse_wait_budget_env(raw: Option<&str>, amd: bool) -> Option<Duration> {
