@@ -11,15 +11,22 @@
 //!
 //! A draw or dispatch whose pipeline is still not made (a first run has no
 //! list, and the title creates its second batch 23 s before its world)
-//! asks for it ahead of the queue and waits ([`ready`]). On an AMD host
-//! ([`amd_defaults`]) a worker may be inside a driver compile of its own, so
+//! asks for it ahead of the queue and waits ([`ready`]). On a native-Windows
+//! AMD host ([`amd_defaults`]; not under Wine/Proton, which was not
+//! measured) a worker may be inside a driver compile of its own, so
 //! `LARP_PIPELINE_REQUESTED_WORKERS` (2 by default) of the steady workers
-//! take only the asked-for ones while the title is in play, and a
-//! not-lasting one's draw is dropped rather than waited for while its ask is
-//! within its drop window: the first `LARP_PIPELINE_DROP_FRAMES` frames or
-//! `LARP_PIPELINE_DROP_MS` of wall time since its first ask, whichever lasts
-//! longer. Both defaults came from AMD sessions and are gated to AMD; the
-//! environment variables force or turn either off on any host.
+//! take only the asked-for ones while the title is in play, and the opt-in
+//! wait budget (`LARP_PIPELINE_WAIT_MS`) defaults on there too. The drop
+//! window itself is not AMD-gated: while a wait budget is active (the AMD
+//! default, or set on any host), a not-lasting one's draw is dropped rather
+//! than waited for while its ask is within its drop window — the first
+//! `LARP_PIPELINE_DROP_FRAMES` frames or `LARP_PIPELINE_DROP_MS` of wall
+//! time since its first ask, whichever lasts longer (defaults 3 and 150).
+//! Without a budget the window never applies, so on an NVIDIA/Linux host
+//! with no env vars set the behaviour is main's; a host that already set
+//! `LARP_PIPELINE_WAIT_MS` sees this mixed window instead of main's
+//! dropped-once drop. The environment variables force or turn the budget
+//! and the reservation off on any host.
 //!
 //! By default, a graphics pipeline made before any draw asked for it is released as
 //! soon as it is made ([`Pending::make`]): what its making leaves is its
@@ -727,7 +734,7 @@ fn budgeted_wait(
         return BudgetedWait::SkipQuadVariant;
     }
     match budget {
-        Some(d) if !lasting && within_drop_window => BudgetedWait::Wait(d),
+        Some(d) if within_drop_window => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
 }
@@ -757,11 +764,25 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 
 /// Whether the defaults measured on AMD Radeon (an RX 9060 XT, driver
 /// 32.0.32029.2010, Windows 11) apply: the wait budget and the worker
-/// reservation default on only on an AMD host (`is_amd()`), since NVIDIA and
-/// Linux were not measured; the environment overrides either way.
+/// reservation default on only on an AMD host (`is_amd()`) on native
+/// Windows, since NVIDIA and Linux/Proton were not measured; the
+/// environment overrides either way. The `!on_wine()` scope is the same one
+/// `host`'s `is_nvidia_blackwell` uses: under Wine the AMD adapter behind
+/// vkd3d-proton is a different driver path than the one measured.
 fn amd_defaults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()))
+    *ON.get_or_init(|| {
+        amd_defaults_for(
+            crate::host::host().is_some_and(|h| h.is_amd()),
+            crate::host::on_wine(),
+        )
+    })
+}
+
+/// The [`amd_defaults`] gate on its two inputs: an AMD host, and not under
+/// Wine/Proton.
+fn amd_defaults_for(is_amd: bool, on_wine: bool) -> bool {
+    is_amd && !on_wine
 }
 
 /// The budget `LARP_PIPELINE_WAIT_MS` asks for: 10 ms when unset on an AMD
@@ -777,9 +798,12 @@ fn parse_wait_budget_env(raw: Option<&str>, amd: bool) -> Option<Duration> {
 /// Per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for non-lasting
 /// graphics pipelines: 10 ms when unset on an AMD host (played sessions:
 /// frames of 100 ms and more per 10k frames 35 -> 14, no pop-in); none on
-/// another host unless set (`=0` turns it off there too). The default leaves
-/// the default path: every pipeline waited for where the title's watchdog is
-/// fed ([`waits_for_all`]), a lasting one past the frame's budget, as before.
+/// another host unless set (`=0` turns it off there too). With no budget the
+/// wait is main's default path: every pipeline waited for where the title's
+/// watchdog is fed ([`waits_for_all`]), a lasting one past the frame's
+/// budget. An active budget is also what activates the drop window
+/// ([`may_drop`]) on any host; its defaults (3 frames / 150 ms) are not
+/// host-gated, only this activation is.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -797,22 +821,30 @@ fn pipeline_wait_budget() -> Option<Duration> {
 
 /// How many frames since the first ask a not-yet-made non-lasting graphics
 /// pipeline may be budget-dropped before the ask waits in full:
-/// `LARP_PIPELINE_DROP_FRAMES`, 3 when unset (1 is the old behaviour).
+/// `LARP_PIPELINE_DROP_FRAMES`, 3 when unset on every host. The count only
+/// matters while a wait budget is active ([`pipeline_wait_budget`]): without
+/// one the drop window never applies, so the default is inert off-AMD
+/// (where the budget is off unless set). `0` reads as `1`.
 fn parse_drop_frames(raw: Option<&str>) -> u8 {
     raw.and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(3).max(1)
 }
 
-/// [`parse_drop_frames`] of the environment: a worker needs 100-450 ms for a
-/// graphics pipeline, and one frame of 10 ms left the second ask blocking on
-/// it.
+/// [`parse_drop_frames`] of the environment: a worker needs 600-900 ms for
+/// a graphics pipeline (the range measured in the AMD sessions), and one
+/// frame of drop left the second ask blocking on it.
 fn pipeline_drop_frames() -> u8 {
     static N: OnceLock<u8> = OnceLock::new();
     *N.get_or_init(|| parse_drop_frames(std::env::var("LARP_PIPELINE_DROP_FRAMES").ok().as_deref()))
 }
 
 /// The wall-clock half of the drop window, `LARP_PIPELINE_DROP_MS`: 150 ms
-/// when unset or unreadable; `0` turns it off and leaves the frames
-/// ([`parse_drop_frames`]) as the whole window.
+/// when unset or unreadable, on every host; like the frames half it only
+/// acts while a wait budget is active. `0` turns it off and leaves the
+/// frames ([`parse_drop_frames`]) as the whole window: together with
+/// `LARP_PIPELINE_DROP_FRAMES=1` that is the closest to main with a budget
+/// (main's dropped-once drop), not identical to it — main had no wall-clock
+/// half and dropped once per pipeline, here the window counts from the
+/// first ask.
 fn parse_drop_ms(raw: Option<&str>) -> Option<Duration> {
     const DEFAULT_MS: u64 = 150;
     let ms = match raw {
@@ -840,7 +872,7 @@ fn pipeline_drop_ms() -> Option<Duration> {
 /// frames alone gave a pipeline of a new zone 65 ms of drops on a fast PC and
 /// then a full block on its compile, while the wall clock gave a slow one
 /// longer than the fast one. Without a recorded time (`asked_at`, a reader
-/// that raced the first ask) the frames are the window as before.
+/// that raced the first ask) the frames alone are the window.
 fn may_drop(
     asked: u64,
     asked_at: Option<Instant>,
@@ -2057,15 +2089,21 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// The next pipeline for a worker, waiting for one: a worker kept for the
 /// pipelines draws ask for (`requested_only`, [`requested_workers`]) waits
 /// on [`REQUESTED_AVAILABLE`], which only those notifications wake, so it is
-/// never busy with a queued one when a draw first asks.
-fn next(worker: usize, requested_only: bool) -> Arc<Pending> {
-    let signal = if requested_only { &REQUESTED_AVAILABLE } else { &AVAILABLE };
+/// never busy with a queued one when a draw first asks. `requested_only` is
+/// re-evaluated at each wake, so a hold that starts or ends while the worker
+/// waits is honoured from its next wake on (a worker parked on
+/// [`REQUESTED_AVAILABLE`] when the hold starts is woken by the next asked
+/// pipeline, then re-evaluates; the hold is taken once at startup, before
+/// these workers spawn, so in play the parked mode does not change).
+fn next(worker: usize, requested_only: impl Fn() -> bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let popped = if requested_only { queue.pop_requested(worker) } else { queue.pop(worker) };
+        let only = requested_only();
+        let popped = if only { queue.pop_requested(worker) } else { queue.pop(worker) };
         if let Some(p) = popped {
             return p;
         }
+        let signal = if only { &REQUESTED_AVAILABLE } else { &AVAILABLE };
         queue = signal.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -2183,7 +2221,9 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 /// where nothing draws, they make the queued ones like any other worker and
 /// the hold loses no throughput. 2 when unset on an AMD host (the default is
 /// gated with the wait budget, [`amd_defaults`]), none elsewhere; 0 turns the
-/// reservation off.
+/// reservation off. An unreadable value falls back to the same host default
+/// as unset (2 on AMD, 0 elsewhere) — unlike `LARP_PIPELINE_WAIT_MS`, where
+/// unreadable means no budget.
 fn parse_requested_workers(raw: Option<&str>, amd: bool) -> usize {
     const DEFAULT_AMD: usize = 2;
     match raw.and_then(|value| value.trim().parse::<usize>().ok()) {
@@ -2275,9 +2315,10 @@ fn workers() -> bool {
                         let asked = Instant::now();
                         // A worker kept for the pipelines draws ask for takes
                         // queued ones only while the title is held at its
-                        // menu, where nothing draws: the hold keeps its workers.
-                        let requested_only = !takes_queued(i, steady, reserved, holding_input());
-                        let p = next(i, requested_only);
+                        // menu, where nothing draws: the hold keeps its
+                        // workers. Re-evaluated by `next` at each wake, so a
+                        // hold that ends while it waits is not lost.
+                        let p = next(i, || !takes_queued(i, steady, reserved, holding_input()));
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2846,6 +2887,19 @@ mod tests {
     }
 
     #[test]
+    fn the_amd_defaults_gate_excludes_wine() {
+        // Native-Windows AMD: the measured defaults apply. Under
+        // Wine/Proton the same AMD adapter (vkd3d-proton) was not measured,
+        // so it gets main's defaults, like `is_nvidia_blackwell`'s scope.
+        // Non-AMD: off either way. Set env vars still override on any host
+        // (see `parse_wait_budget_env` / `parse_requested_workers`).
+        assert!(amd_defaults_for(true, false));
+        assert!(!amd_defaults_for(true, true));
+        assert!(!amd_defaults_for(false, false));
+        assert!(!amd_defaults_for(false, true));
+    }
+
+    #[test]
     fn wait_budget_is_10_ms_on_amd_unless_told_otherwise() {
         // Unset on AMD: 10 ms, the default that keeps a frame from holding on
         // a maker. Unset elsewhere: no budget (the default wait path), since
@@ -2893,7 +2947,7 @@ mod tests {
         assert_eq!(parse_drop_ms(None), Some(Duration::from_millis(150)));
         assert_eq!(parse_drop_ms(Some("250")), Some(Duration::from_millis(250)));
         assert_eq!(parse_drop_ms(Some(" 80 ")), Some(Duration::from_millis(80)));
-        // Off: the frames alone remain the window, as before.
+        // Off: the frames alone remain the window.
         assert_eq!(parse_drop_ms(Some("0")), None);
         assert_eq!(parse_drop_ms(Some(" 0 ")), None);
         // Unreadable, like LARP_PIPELINE_DROP_FRAMES: the default.
@@ -2937,10 +2991,10 @@ mod tests {
         assert!(may_drop(100, Some(at), frame(7), at + Duration::from_millis(149), 3, ms150));
         assert!(!may_drop(100, Some(at), frame(7), at + Duration::from_millis(150), 3, ms150));
         // No time recorded (a reader that raced the first ask): the frames
-        // alone, as before.
+        // alone.
         assert!(may_drop(100, None, frame(2), after(at, 46, 2), 3, ms150));
         assert!(!may_drop(100, None, frame(3), after(at, 46, 3), 3, ms150));
-        // A frame count that went back is within the frames, as before.
+        // A frame count that went back is within the frames.
         assert!(may_drop(100, Some(at), 99, at, 3, ms150));
     }
 
@@ -3054,6 +3108,10 @@ mod tests {
         assert_eq!(parse_requested_workers(None, false), 0);
         assert_eq!(parse_requested_workers(Some(""), true), 2);
         assert_eq!(parse_requested_workers(Some("junk"), false), 0);
+        // Unreadable on AMD: the reserved-workers default, like unset (not
+        // off, as an unreadable LARP_PIPELINE_WAIT_MS is).
+        assert_eq!(parse_requested_workers(Some("junk"), true), 2);
+        assert_eq!(parse_requested_workers(Some("-1"), true), 2);
         // Set: it applies on any host.
         assert_eq!(parse_requested_workers(Some("0"), true), 0);
         assert_eq!(parse_requested_workers(Some(" 1 "), false), 1);
